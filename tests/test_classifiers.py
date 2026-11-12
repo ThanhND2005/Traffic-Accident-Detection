@@ -76,11 +76,14 @@ def test_post_processor_multi_vehicle_extension():
     }
     pp.process_frame_candidate(15, c3)
     
-    # Check that confirmed event was extended to include vehicle 3
-    last_event = pp.get_summary()[-1]
-    assert set(last_event["tracks"]) == {1, 2, 3}
-    assert last_event["num_vehicles"] == 3
-    assert last_event["frame_end"] == 15
+    # The active incident expands, while its earlier alert remains a snapshot.
+    active = pp.active_incidents[-1]
+    assert set(active["tracks"]) == {1, 2, 3}
+    assert active["num_vehicles"] == 3
+    assert active["frame_end"] == 15
+    logged = pp.get_summary()[-1]
+    assert set(logged["tracks"]) == {1, 2}
+    assert logged["frame_end"] == 11
 
 
 def test_trajectory_lstm_checkpoint_load(tmp_path):

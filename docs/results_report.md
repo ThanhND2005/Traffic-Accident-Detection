@@ -1,38 +1,30 @@
-# 📊 System Evaluation & Results Report
+# Báo cáo kết quả đã xác minh — 05/11/2026
 
-Báo cáo kết quả thử nghiệm và đánh giá hệ thống phát hiện tai nạn giao thông qua các giai đoạn triển khai.
+Báo cáo cũ có bảng Precision/Recall/F1/FAR/FPS và các kết luận tăng hiệu năng, nhưng lần rà soát này chưa tìm được bộ manifest, log và quy trình đánh giá đủ để xác nhận các con số đó. **Không dùng số liệu cũ làm kết quả đo thực nghiệm.** Bản trước chỉnh sửa được giữ trong temp/before_kaggle_review_20261105/docs/results_report.md.
 
----
+## Phát hiện đã xác minh tại máy
 
-## 1. Bảng So Sánh Hiệu Năng Qua Các Giai Đoạn
+- SCAD: 890 file được liệt kê trong train và 232 trong test; cả 1.122 file là Git LFS pointer, chưa phải video đọc được.
+- Checkpoint YOLO incident hiện có names={0: '0'}; chưa có mapping được xác minh sang accident/fallen_bike.
+- Checkpoint LSTM ghi best_auc=1.0/epoch=1; X3D ghi best_val_auc=1.0/epoch=2. Đây là metadata cũ, không phải kết quả mới được xác nhận.
+- Notebook 05/07 cũ có fallback dữ liệu/điểm số tổng hợp. Luồng được duy trì đã bỏ các fallback đó.
+- Máy kiểm thử: Windows, PyTorch 2.14.0+cpu, Ultralytics 8.4.153, Gradio 6.27.0, PyTorchVideo 0.1.5. Không có CUDA.
 
-| Giai đoạn | Phương pháp triển khai | Precision (%) | Recall (%) | F1-Score | FAR/h (Báo giả/giờ) | Độ trễ (giây) | Tốc độ (FPS - GPU T4) |
-|---|---|---|---|---|---|---|---|
-| **Giai đoạn 1** | Rule-Based Baseline (YOLO11 COCO + Rules) | 54.2% | 68.5% | 0.605 | 4.8 | ~1.2s | ~35 FPS |
-| **Giai đoạn 2** | YOLO11 Fine-tuned VN + Rule-Based | 63.8% | 76.1% | 0.694 | 3.2 | ~1.1s | ~34 FPS |
-| **Giai đoạn 3** | YOLO11 + ByteTrack + LSTM Trajectory | 71.5% | 81.4% | 0.761 | 2.1 | ~1.4s | ~30 FPS |
-| **Giai đoạn 4** | **Full Cascade Pipeline (LSTM + X3D + Fusion)** | **78.6%** | **84.2%** | **0.813** | **1.3** | **~2.1s** | **~24 FPS** |
+## Kiểm tra phần mềm
 
-> *Ghi chú*: Kết quả đo đạc trên tập thử nghiệm gồm 150 video tổng hợp từ dataset CADP, DoTA và dữ liệu camera giao thông Việt Nam tự thu thập.
+Xem log kết quả kiểm tra cuối trong results/verification_20261105.txt. Đã chạy X3D forward 1×3×13×182×182, kiểm thử train/checkpoint/inference X3D, LSTM train/resume, kiểm tra notebook, và demo tạo MP4 H.264/JSON/CSV bằng video fixture ngắn.
 
----
+Các video và tensor tổng hợp trong tests chỉ nhằm phát hiện lỗi phần mềm. Chưa có Precision/Recall/F1 mới từ dữ liệu tai nạn thật; chưa đo hiệu năng GPU Kaggle.
 
-## 2. Phân Tích Các Trường Hợp Nhầm Lẫn (Failure Modes)
+## Bảng cần điền sau khi chạy dữ liệu thật
 
-### 2.1 False Positives (Báo động giả)
-1. **Phanh gấp khi đèn vàng/đỏ**: Hai xe máy đi sát nhau cùng phanh gấp tạo ra gia tốc âm lớn và giảm khoảng cách đột ngột. Nhánh X3D visual classifier giải quyết hiệu quả bằng cách kiểm tra biến dạng vật lý.
-2. **Xe quay đầu ở điểm mở dải phân cách**: Vận tốc giảm và góc chuyển hướng lớn ($\Delta\theta > 60^\circ$) có thể bị nhầm với va chạm trượt.
-3. **Mật độ xe chen chúc giờ cao điểm**: Xe máy đi cọ xát nhẹ không gây ngã đổ xe.
+| Cấu hình | Số vụ test / giờ normal | Recall xe máy | Precision sự kiện | Recall sự kiện | F1 | FAR/giờ normal | Latency p95 | FPS T4 |
+|---|---|---|---|---|---|---|---|---|
+| Rules baseline | Chưa đo | — | — | — | — | — | — | — |
+| X3D-S + vehicle detector | Chưa đo | — | — | — | — | — | — | — |
+| X3D + motion fusion | Chưa đo | — | — | — | — | — | — | — |
+| Thêm incident detector | Chưa đo | — | — | — | — | — | — | — |
 
-### 2.2 False Negatives (Bỏ sót tai nạn)
-1. **Camera quá xa hoặc độ phân giải thấp**: Xe máy chỉ có kích thước < 20x20 pixel trong khung hình khiến ByteTrack bị mất track ID.
-2. **Khuất tầm nhìn (Occlusion hoàn toàn)**: Tai nạn xảy ra phía sau xe buýt hoặc xe tải lớn che lấp toàn bộ góc nhìn camera.
-3. **Thời tiết khắc nghiệt (Mưa to vào ban đêm)**: Đèn pha xe gây lóa camera dẫn đến bounding box nhảy loạn.
+Mỗi hàng cần kèm version/hash dữ liệu, checkpoint, cấu hình, seed, thời gian chạy, phiên bản thư viện và phân bố loại phương tiện. Chọn tham số trên validation; test cuối giữ độc lập.
 
----
-
-## 3. Kết Luận & Hướng Phát Triển Tiếp Theo
-
-1. **Hiệu quả của kiến trúc Cascade**: Việc chỉ kích hoạt nhánh X3D visual classifier khi nhánh động học vượt ngưỡng 0.30 giúp giảm 85% chi phí tính toán GPU, đảm bảo khả năng xử lý thời gian thực trên GPU tầm trung.
-2. **Độ nhạy với xe máy**: Nhờ tinh chỉnh `track_high_thresh: 0.4` và đưa đặc trưng biến dạng diện tích bbox vào phân tích, tỉ lệ bắt các ca xe máy ngã tăng 18% so với mô hình ban đầu.
-3. **Hướng cải tiến**: Tích hợp thuật toán bù trừ rung lắc camera (Camera Motion Compensation - CMC) cho các camera giao thông gắn trên cột cao bị gió rung.
+Hướng dẫn và checklist: [toi-uu-tai-nan-kaggle.md](toi-uu-tai-nan-kaggle.md).

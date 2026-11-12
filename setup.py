@@ -6,8 +6,7 @@ setup(
     description="Automated Traffic Accident Detection System using YOLO11, ByteTrack, and Multi-modal Cascade Fusion",
     author="Antigravity AI Team",
     author_email="contact@example.com",
-    packages=find_packages(where="src"),
-    package_dir={"": "src"},
+    packages=find_packages(include=["src", "src.*"]),
     python_requires=">=3.9",
     install_requires=[
         "torch>=2.0.0",

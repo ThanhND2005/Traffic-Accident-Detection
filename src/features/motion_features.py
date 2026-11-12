@@ -46,6 +46,9 @@ def moving_average(data: np.ndarray, window: int = 5) -> np.ndarray:
     return smoothed
 
 
+FEATURE_SCHEMA = "motion15_time30_v2"
+
+
 class MotionFeatureExtractor:
     """
     Extracts motion dynamics and relational interaction features from tracked trajectories.
@@ -58,6 +61,7 @@ class MotionFeatureExtractor:
             frame_shape: (height, width) for spatial normalization.
         """
         self.smoothing_window = smoothing_window
+        self.fps = 30.0
         self.frame_shape = frame_shape
         if frame_shape is not None:
             self.h, self.w = frame_shape
@@ -65,7 +69,12 @@ class MotionFeatureExtractor:
         else:
             self.h, self.w, self.diag = 1.0, 1.0, 1.0
 
-    def compute_single_track_features(self, centers: np.ndarray, bboxes: np.ndarray) -> Dict[str, np.ndarray]:
+    def set_frame_shape(self, shape):
+        self.frame_shape = shape
+        self.h, self.w = shape
+        self.diag = float(np.hypot(self.h, self.w))
+
+    def compute_single_track_features(self, centers: np.ndarray, bboxes: np.ndarray, frame_ids=None) -> Dict[str, np.ndarray]:
         """
         Compute kinematic features for a single track.
 
@@ -96,11 +105,15 @@ class MotionFeatureExtractor:
             }
 
         smoothed_centers = moving_average(centers, window=self.smoothing_window)
+        # Convert displacement to a reference 30 FPS cadence; account for missed frames.
+        dt = np.ones(max(0, T - 1), dtype=np.float32)
+        if frame_ids is not None and T > 1:
+            dt = np.maximum(np.diff(frame_ids), 1) * 30.0 / self.fps
 
         # Velocity: v(t) = c(t) - c(t-1)
         velocity = np.zeros((T, 2), dtype=np.float32)
         if T > 1:
-            velocity[1:] = smoothed_centers[1:] - smoothed_centers[:-1]
+            velocity[1:] = (smoothed_centers[1:] - smoothed_centers[:-1]) / dt[:, None]
             velocity[0] = velocity[1]  # edge replicate
 
         speed = np.linalg.norm(velocity, axis=1)
@@ -108,7 +121,7 @@ class MotionFeatureExtractor:
         # Acceleration: a(t) = v(t) - v(t-1)
         acceleration = np.zeros((T, 2), dtype=np.float32)
         if T > 1:
-            acceleration[1:] = velocity[1:] - velocity[:-1]
+            acceleration[1:] = (velocity[1:] - velocity[:-1]) / dt[:, None]
             acceleration[0] = acceleration[1]
 
         accel_mag = np.linalg.norm(acceleration, axis=1)
@@ -181,8 +194,8 @@ class MotionFeatureExtractor:
         centers_b = np.array([frames_b[f]["center"] for f in selected_frames], dtype=np.float32)
         bboxes_b = np.array([frames_b[f]["bbox"] for f in selected_frames], dtype=np.float32)
 
-        feat_a = self.compute_single_track_features(centers_a, bboxes_a)
-        feat_b = self.compute_single_track_features(centers_b, bboxes_b)
+        feat_a = self.compute_single_track_features(centers_a, bboxes_a, selected_frames)
+        feat_b = self.compute_single_track_features(centers_b, bboxes_b, selected_frames)
 
         T = len(selected_frames)
         feature_matrix = np.zeros((T, 15), dtype=np.float32)
@@ -204,7 +217,8 @@ class MotionFeatureExtractor:
 
         delta_dist = np.zeros((T,), dtype=np.float32)
         if T > 1:
-            delta_dist[1:] = distances[1:] - distances[:-1]
+            dt = np.maximum(np.diff(selected_frames), 1) * 30.0 / self.fps
+            delta_dist[1:] = (distances[1:] - distances[:-1]) / dt
         feature_matrix[:, 11] = delta_dist / (self.diag + 1e-6)
 
         # Pairwise IoU

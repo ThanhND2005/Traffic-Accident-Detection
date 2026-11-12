@@ -1,130 +1,76 @@
-"""
-Visual Video Classifier (X3D-S Wrapper).
-Operates as the visual branch in the cascade architecture to analyze spatio-temporal video crops (ROI).
-"""
-
-import os
-from typing import List, Optional, Tuple
-import numpy as np
+"""Shared X3D architecture and preprocessing for training and inference."""
+from pathlib import Path
+import ssl
 import cv2
+import numpy as np
 import torch
-import torch.nn as nn
+from torch import nn
+
+VIDEO_SCHEMA = "x3d_scene_rgb_letterbox_v1"
 
 
-class Lightweight3DCNN(nn.Module):
-    """
-    Lightweight fallback 3D CNN architecture for spatio-temporal video classification
-    when PyTorchVideo or internet access for torch.hub is unavailable.
-    """
+def build_video_model(pretrained=False):
+    # Import the model only; no torch.hub dependency on an unpinned GitHub branch.
+    from pytorchvideo.models.hub import x3d_s
+    if pretrained:
+        orig_ctx = getattr(ssl, "_create_default_https_context", None)
+        try:
+            ssl._create_default_https_context = getattr(ssl, "_create_unverified_context", ssl.create_default_context)
+            model = x3d_s(pretrained=True)
+        finally:
+            if orig_ctx is not None:
+                ssl._create_default_https_context = orig_ctx
+    else:
+        model = x3d_s(pretrained=False)
+    head = model.blocks[-1]
+    head.proj = nn.Linear(head.proj.in_features, 1)
+    head.activation = None  # BCEWithLogitsLoss; sigmoid is applied once at inference.
+    head.pool.pool = nn.AdaptiveAvgPool3d((1, 1, 1))
+    return model
 
-    def __init__(self, in_channels: int = 3, num_classes: int = 1):
-        super().__init__()
-        self.features = nn.Sequential(
-            nn.Conv3d(in_channels, 32, kernel_size=(3, 3, 3), stride=(1, 2, 2), padding=(1, 1, 1)),
-            nn.BatchNorm3d(32),
-            nn.ReLU(inplace=True),
-            nn.MaxPool3d(kernel_size=(1, 2, 2), stride=(1, 2, 2)),
-            nn.Conv3d(32, 64, kernel_size=(3, 3, 3), stride=(1, 2, 2), padding=(1, 1, 1)),
-            nn.BatchNorm3d(64),
-            nn.ReLU(inplace=True),
-            nn.AdaptiveAvgPool3d((1, 1, 1)),
-        )
-        self.classifier = nn.Sequential(
-            nn.Dropout(0.3),
-            nn.Linear(64, num_classes),
-            nn.Sigmoid(),
-        )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # x shape: (B, C, T, H, W)
-        feat = self.features(x)
-        feat = feat.view(feat.size(0), -1)
-        return self.classifier(feat)
+def resize_frame(frame, crop_size):
+    """Preserve the whole scene, including small vehicles near the frame edges."""
+    h, w = frame.shape[:2]
+    scale = crop_size / max(h, w)
+    resized = cv2.resize(frame, (max(1, round(w * scale)), max(1, round(h * scale))))
+    canvas = np.full((crop_size, crop_size, 3), 114, dtype=np.uint8)
+    top, left = (crop_size - resized.shape[0]) // 2, (crop_size - resized.shape[1]) // 2
+    canvas[top:top + resized.shape[0], left:left + resized.shape[1]] = resized
+    return canvas
+
+
+def preprocess_frames(frames, num_frames=13, crop_size=182):
+    if not frames:
+        raise ValueError("Cannot classify an empty clip")
+    indices = np.linspace(0, len(frames) - 1, num_frames).round().astype(int)
+    array = np.stack([cv2.cvtColor(resize_frame(frames[i], crop_size), cv2.COLOR_BGR2RGB)
+                      for i in indices]).astype(np.float32) / 255.0
+    array = (array - 0.45) / 0.225
+    return torch.from_numpy(array.transpose(3, 0, 1, 2).copy())
 
 
 class VideoAccidentClassifier:
-    """
-    X3D-S / 3D CNN visual classifier for detecting accident presence within video clips.
-    """
-
-    def __init__(
-        self,
-        weights_path: Optional[str] = None,
-        device: Optional[str] = None,
-        num_frames: int = 16,
-        crop_size: int = 160,
-    ):
-        self.num_frames = num_frames
-        self.crop_size = crop_size
+    def __init__(self, weights_path=None, device=None, num_frames=13, crop_size=182):
+        if not weights_path or not Path(weights_path).is_file():
+            raise FileNotFoundError("Visual inference requires a trained X3D checkpoint")
+        checkpoint = torch.load(weights_path, map_location="cpu", weights_only=False)
+        if checkpoint.get("preprocess_schema") != VIDEO_SCHEMA:
+            raise ValueError("Legacy/incompatible visual checkpoint: retrain with notebook 06")
+        self.num_frames = checkpoint["num_frames"]
+        self.crop_size = checkpoint["crop_size"]
+        self.clip_seconds = checkpoint["clip_seconds"]
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-        self.weights_path = weights_path
-        self.model = self._build_model()
+        self.model = build_video_model(pretrained=False)
+        self.model.load_state_dict(checkpoint["model_state_dict"], strict=True)
+        self.model.to(self.device).eval()
 
-    def _build_model(self) -> nn.Module:
-        """Initializes X3D-S with fine-tuning head, or fallback architecture."""
-        try:
-            # Attempt to load X3D from torch.hub / pytorchvideo
-            model = torch.hub.load("facebookresearch/pytorchvideo", "x3d_s", pretrained=False)
-            in_features = model.blocks[5].proj.in_features if hasattr(model.blocks[5].proj, 'in_features') else 2048
-            model.blocks[5].proj = nn.Sequential(
-                nn.Linear(in_features, 1),
-                nn.Sigmoid(),
-            )
-        except Exception:
-            # Fallback lightweight architecture
-            model = Lightweight3DCNN(in_channels=3, num_classes=1)
+    def preprocess_clip(self, frames):
+        return preprocess_frames(frames, self.num_frames, self.crop_size).unsqueeze(0).to(self.device)
 
-        if self.weights_path and os.path.exists(self.weights_path):
-            try:
-                try:
-                    state_dict = torch.load(self.weights_path, map_location=self.device, weights_only=False)
-                except TypeError:
-                    state_dict = torch.load(self.weights_path, map_location=self.device)
-                model.load_state_dict(state_dict)
-            except Exception as e:
-                print(f"[Warning] Failed to load X3D weights from {self.weights_path}: {e}")
-
-        model.to(self.device)
-        model.eval()
-        return model
-
-    def preprocess_clip(self, frames: List[np.ndarray]) -> torch.Tensor:
-        """
-        Preprocess a list of BGR frame images into normalized tensor (1, C, T, H, W).
-        """
-        if len(frames) == 0:
-            return torch.zeros((1, 3, self.num_frames, self.crop_size, self.crop_size), device=self.device)
-
-        # Uniform temporal sampling to get exactly `num_frames`
-        indices = np.linspace(0, len(frames) - 1, self.num_frames).astype(int)
-        processed_frames = []
-        for idx in indices:
-            frame = frames[idx]
-            resized = cv2.resize(frame, (self.crop_size, self.crop_size))
-            # Convert BGR to RGB, normalize to [0, 1]
-            rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
-            # Normalize with ImageNet mean and std
-            mean = np.array([0.45, 0.45, 0.45], dtype=np.float32)
-            std = np.array([0.225, 0.225, 0.225], dtype=np.float32)
-            rgb = (rgb - mean) / std
-            processed_frames.append(rgb)
-
-        # (T, H, W, C) -> (C, T, H, W)
-        tensor = np.stack(processed_frames, axis=0)  # (T, H, W, C)
-        tensor = np.transpose(tensor, (3, 0, 1, 2))  # (C, T, H, W)
-        tensor = torch.from_numpy(tensor).float().unsqueeze(0).to(self.device)
-        return tensor
-
-    def predict(self, frames: List[np.ndarray]) -> float:
-        """
-        Inference on video clip.
-
-        Returns:
-            Probability of accident in [0, 1].
-        """
-        self.model.eval()
-        with torch.no_grad():
-            tensor = self.preprocess_clip(frames)
-            out = self.model(tensor)
-            prob = float(out.squeeze().cpu().item())
-        return prob
+    @torch.inference_mode()
+    def predict(self, frames):
+        with torch.autocast(device_type="cuda", dtype=torch.float16,
+                            enabled=str(self.device).startswith("cuda")):
+            logits = self.model(self.preprocess_clip(frames))
+        return float(torch.sigmoid(logits.float()).item())

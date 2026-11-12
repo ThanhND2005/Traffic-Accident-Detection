@@ -1,0 +1,9 @@
+# Keep Kaggle's CUDA-enabled torch/torchvision; never install a CPU torch wheel here.
+ultralytics>=8.3,<9
+gradio>=5,<7
+pyyaml>=6,<7
+scikit-learn>=1.3,<2
+pytorchvideo==0.1.5
+imageio-ffmpeg>=0.5,<1
+nbformat>=5,<6
+pytest>=7,<10

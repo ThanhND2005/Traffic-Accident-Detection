@@ -1,3 +1,7 @@
+> **Hướng dẫn Kaggle mới (06/11/2026):** xem [Hướng dẫn từng bước với dataset có sẵn](docs/huong-dan-kaggle-tung-buoc.md). Notebook 00, 04–09 đã cấu hình ACCIDENT, Motorcycle Accident Video Dataset và Vehicle Dataset for YOLO; tự chuẩn hóa dữ liệu và khôi phục đường dẫn checkpoint. Nhánh LSTM vẫn cần nhãn cặp track bổ sung.
+
+> **Cập nhật 05/11/2026:** đọc [hướng dẫn đã rà soát và kế hoạch tối ưu](docs/toi-uu-tai-nan-kaggle.md) trước khi chạy. Notebook 00, 04–09 và runtime đã cập nhật; các lịch tuần, đường dẫn, cấu hình và ước tính hiệu năng bên dưới là tài liệu cũ, chưa được kiểm chứng lại. Các nhánh học sâu mặc định tắt cho đến khi có checkpoint mới đúng schema.
+
 # 🚦 Traffic Accident Detection System
 
 [![Python 3.9+](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org/downloads/)
@@ -178,3 +182,8 @@ pytest tests/ -v
 
 ## 📄 Bản Quyền
 Dự án được phân phối dưới giấy phép MIT License.
+
+
+## Cập nhật tối ưu 06/11/2026
+
+Xem [báo cáo, dataset và hướng dẫn Kaggle](docs/ket-qua-toi-uu-20261106.md). Video tai nạn dài cần event_start_sec/event_end_sec trước train; dùng python -m scripts.audit_video_manifest để kiểm tra.

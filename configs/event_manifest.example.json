@@ -1,0 +1,17 @@
+[
+  {
+    "video_file": "validation_normal.mp4", "source_id": "camera_C_day_1",
+    "split": "val", "events": []
+  },
+  {
+    "video_file": "validation_crashes.mp4", "source_id": "camera_D_day_1", "split": "val",
+    "events": [
+      {"start_sec": 12.4, "end_sec": 17.0, "vehicle_types": ["motorcycle", "car"]},
+      {"start_sec": 35.0, "end_sec": 40.0, "vehicle_types": ["motorcycle"]}
+    ]
+  },
+  {
+    "video_file": "test_crash.mp4", "source_id": "camera_E_day_2", "split": "test",
+    "events": [{"start_sec": 20.0, "end_sec": 25.0, "vehicle_types": ["motorcycle", "truck"]}]
+  }
+]

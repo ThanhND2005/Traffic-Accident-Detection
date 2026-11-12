@@ -1,0 +1,18 @@
+# =====================================================================
+# Dataset Configuration for Fine-tuning YOLO11 on Traffic Incidents
+# Supports: Vehicle Collision (accident) & Motorcycle/Bike Fall (fallen_bike)
+# =====================================================================
+
+# Đường dẫn thư mục gốc dataset (Tự động thích ứng trên Local / Kaggle / Colab)
+path: datasets/accident_yolo
+train: images/train
+val: images/val
+test: images/test
+
+# ── Định nghĩa các lớp (Classes) ──
+# NHÁNH SỰ CỐ RIÊNG. Remap annotation thật trước khi dùng; sửa YAML không đổi nhãn.
+# Detector phương tiện dùng configs/data.yaml hoặc COCO, không dùng trọng số này để tracking xe.
+nc: 2
+names:
+  0: accident       # Vùng va chạm được gán nhãn, không suy từ tên video
+  1: fallen_bike    # Xe máy/xe đạp ngã, cần mẫu thật và nhãn nhất quán

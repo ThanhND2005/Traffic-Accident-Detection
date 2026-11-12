@@ -1,0 +1,6 @@
+clip_id,video_path,source_id,split,label,start_sec,end_sec,event_start_sec,event_end_sec,vehicle_type,camera_id,dataset
+train_normal_01,videos/train_normal_01.mp4,camera_A_recording_01,train,0,0,20,,,motorcycle,camera_A,own_cctv
+train_crash_01,videos/train_crash_01.mp4,camera_B_recording_01,train,1,0,20,10,12,motorcycle,camera_B,own_cctv
+val_normal_01,videos/val_normal_01.mp4,camera_C_recording_01,val,0,0,20,,,motorcycle,camera_C,own_cctv
+val_crash_01,videos/val_crash_01.mp4,camera_D_recording_01,val,1,0,20,8,10,car,camera_D,own_cctv
+test_crash_01,videos/test_crash_01.mp4,camera_E_recording_01,test,1,0,20,8,10,motorcycle,camera_E,own_cctv

@@ -1,242 +1,210 @@
-"""
-Interactive Gradio Web Application for Traffic Accident Detection.
-Allows users to upload traffic videos, adjust detection parameters in real-time,
-and inspect flagged accident events with timestamps, severity levels, and bounding box highlights.
-"""
-
+"""Kaggle/local video demo with configurable alerts and downloadable evidence."""
 import os
 import sys
-import asyncio
 from pathlib import Path
-
-# Ensure project root is in sys.path
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
-
-# Set a dedicated local temp folder to avoid Windows AppData locking issues
-temp_cache = PROJECT_ROOT / "temp" / "gradio_cache"
-temp_cache.mkdir(parents=True, exist_ok=True)
-os.environ["GRADIO_TEMP_DIR"] = str(temp_cache)
-
-# Fix Windows file-locking race condition on video upload & Starlette/AnyIO responses
-if sys.platform == "win32":
-    try:
-        from asyncio.proactor_events import _ProactorBasePipeTransport
-        _orig_call_connection_lost = _ProactorBasePipeTransport._call_connection_lost
-
-        def _call_connection_lost_patched(self, exc=None):
-            try:
-                _orig_call_connection_lost(self, exc)
-            except (ConnectionResetError, OSError):
-                pass
-
-        _ProactorBasePipeTransport._call_connection_lost = _call_connection_lost_patched
-    except Exception:
-        pass
-
-    try:
-        import anyio._core._fileio
-        import starlette.responses
-
-        _orig_anyio_open = anyio._core._fileio.open_file
-
-        async def _retry_anyio_open(file, *args, **kwargs):
-            max_retries = 20
-            delay = 0.05
-            for attempt in range(max_retries):
-                try:
-                    return await _orig_anyio_open(file, *args, **kwargs)
-                except PermissionError:
-                    if attempt < max_retries - 1:
-                        await asyncio.sleep(delay)
-                        delay *= 1.3
-                    else:
-                        raise
-
-        anyio._core._fileio.open_file = _retry_anyio_open
-        anyio.open_file = _retry_anyio_open
-        starlette.responses.anyio.open_file = _retry_anyio_open
-    except Exception:
-        pass
-
+WORK_ROOT = Path("/kaggle/working/accident_demo") if Path("/kaggle").exists() else PROJECT_ROOT / "temp" / "accident_demo"
+WORK_ROOT.mkdir(parents=True, exist_ok=True)
+os.environ.setdefault("GRADIO_TEMP_DIR", str(WORK_ROOT / "cache"))
+import argparse
+import json
+import shutil
 import subprocess
-import tempfile
+import time
+import uuid
+import wave
 import cv2
 import gradio as gr
+import numpy as np
 import pandas as pd
 import yaml
+from src.pipeline import AccidentDetectionPipeline, resolve_path
 
-from src.pipeline import AccidentDetectionPipeline
 
-
-def convert_to_browser_h264(raw_mp4_path: str) -> str:
-    """
-    Convert raw OpenCV mp4v video into browser-compatible H.264 video with yuv420p & faststart.
-    """
-    if not os.path.exists(raw_mp4_path) or os.path.getsize(raw_mp4_path) == 0:
-        return raw_mp4_path
-
-    h264_out = tempfile.NamedTemporaryFile(suffix="_h264.mp4", delete=False)
-    h264_path = h264_out.name
-    h264_out.close()
-
-    try:
+def convert_to_browser_h264(raw_mp4_path, timeout=900):
+    """Publish a browser-compatible MP4 only after encoding and decoding succeed."""
+    source = Path(raw_mp4_path).resolve()
+    if not source.is_file() or source.stat().st_size == 0:
+        raise FileNotFoundError(f"Video nguồn chưa được tạo hoặc rỗng: {source}")
+    target = source.with_name(f"{source.stem}_h264.mp4")
+    temporary = target.with_name(f"{target.stem}.{uuid.uuid4().hex}.tmp.mp4")
+    executable = shutil.which("ffmpeg")
+    if not executable:
         import imageio_ffmpeg
-        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-        cmd = [
-            ffmpeg_exe, "-y",
-            "-i", raw_mp4_path,
-            "-vcodec", "libx264",
-            "-pix_fmt", "yuv420p",
-            "-movflags", "+faststart",
-            h264_path
-        ]
-        res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if res.returncode == 0 and os.path.exists(h264_path) and os.path.getsize(h264_path) > 0:
-            try:
-                os.remove(raw_mp4_path)
-            except OSError:
-                pass
-            return h264_path
-    except Exception as e:
-        print(f"[Warning] Video conversion to H.264 failed ({e}). Returning raw video.")
-
-    return raw_mp4_path
-
-
-def process_uploaded_video(
-    video_path: str,
-    conf_threshold: float,
-    rule_threshold: float,
-    cooldown_sec: float,
-    progress=gr.Progress(),
-):
-    """
-    Process video with user-selected parameters.
-    """
-    if not video_path or not os.path.exists(video_path):
-        return None, pd.DataFrame(columns=["Event ID", "Time", "Level", "Score", "Reasons"]), "⚠️ Please upload a valid video."
-
-    # Load and adjust base config
-    config_file = PROJECT_ROOT / "configs" / "default.yaml"
-    with open(config_file, "r", encoding="utf-8") as f:
-        config = yaml.safe_load(f)
-
-    config["detector"]["conf_threshold"] = conf_threshold
-    config["classifiers"]["rule_based"]["alert_threshold"] = rule_threshold
-    config["postprocessing"]["cooldown_seconds"] = cooldown_sec
-
-    pipeline = AccidentDetectionPipeline(config)
-
-    temp_out = tempfile.NamedTemporaryFile(suffix=".mp4", delete=False)
-    temp_out_path = temp_out.name
-    temp_out.close()
-
-    cap = cv2.VideoCapture(video_path)
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    pipeline.fps = fps
-
-    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-    writer = cv2.VideoWriter(temp_out_path, fourcc, fps, (width, height))
-
-    frame_idx = 0
+        executable = imageio_ffmpeg.get_ffmpeg_exe()
     try:
+        try:
+            result = subprocess.run([
+                executable, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                "-i", str(source), "-map", "0:v:0", "-an", "-c:v", "libx264",
+                "-preset", "veryfast", "-crf", "23",
+                "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-pix_fmt", "yuv420p",
+                "-movflags", "+faststart", str(temporary)],
+                capture_output=True, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(
+                f"Xuất H.264 vượt {timeout} giây. Video gốc vẫn ở {source}. "
+                "Chạy lại cell xuất video với timeout lớn hơn hoặc timeout=None."
+            ) from exc
+        if result.returncode:
+            raise RuntimeError("H.264 conversion failed: " + result.stderr.decode(errors="replace")[-2000:])
+        if not temporary.is_file() or temporary.stat().st_size == 0:
+            raise RuntimeError("FFmpeg không tạo được video H.264.")
+        capture = cv2.VideoCapture(str(temporary))
+        try:
+            ok, frame = capture.read()
+            if not ok or frame is None:
+                raise RuntimeError("Video H.264 đã xuất nhưng không đọc được frame đầu tiên.")
+        finally:
+            capture.release()
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return str(target)
+
+
+def _beep(path):
+    rate = 22050
+    t = np.arange(round(rate * 0.35)) / rate
+    samples = (np.sin(2 * np.pi * 880 * t) * 0.15 * 32767).astype(np.int16)
+    with wave.open(str(path), "wb") as f:
+        f.setnchannels(1); f.setsampwidth(2); f.setframerate(rate); f.writeframes(samples.tobytes())
+    return str(path)
+
+
+def analyze_video(video, source, camera, confidence, warning, high, confirmations, duration,
+                  cooldown, stride, sound, snapshots, config_path="configs/default.yaml"):
+    if warning > high:
+        raise gr.Error("Ngưỡng cảnh báo phải nhỏ hơn hoặc bằng ngưỡng mức cao.")
+    src = int(camera) if source == "Camera local" else video
+    if source == "Camera local" and Path("/kaggle").exists():
+        raise gr.Error("Kaggle không truy cập webcam của máy bạn qua chỉ số 0. Hãy tải video lên.")
+    if src is None:
+        raise gr.Error("Hãy chọn video để phân tích.")
+    config = yaml.safe_load(Path(resolve_path(config_path)).read_text(encoding="utf-8"))
+    config["detector"]["conf_threshold"] = float(confidence)
+    post = config["postprocessing"]
+    post.update(warning_thresh=float(warning), high_confidence_thresh=float(high),
+        min_consecutive_alerts=int(confirmations), min_duration_seconds=float(duration), cooldown_seconds=float(cooldown))
+    # Permit k observations at 0.5-second visual cadence plus the requested dwell.
+    interval = config.get("classifiers", {}).get("visual_x3d", {}).get("inference_interval_seconds", 0.5)
+    post["window_seconds"] = max(float(post.get("window_seconds", 1.5)), duration + interval, confirmations * interval)
+    post["temporal_window"] = max(int(confirmations), post.get("temporal_window", 30))
+    pipeline = AccidentDetectionPipeline(config)
+    run_dir = WORK_ROOT / uuid.uuid4().hex
+    run_dir.mkdir()
+    (run_dir / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
+    json_path, csv_path = run_dir / "events.json", run_dir / "events.csv"
+    raw_path = run_dir / "annotated.mp4"
+    cap, writer = cv2.VideoCapture(src), None
+    index, processed, last_display = 0, 0, 0.0
+    last_frame = None
+    columns = ["event_id", "incident_id", "timestamp_sec", "level", "score", "reasons"]
+    table = pd.DataFrame(columns=columns)
+    started = time.perf_counter()
+    beep = _beep(run_dir / "alert.wav") if sound else None
+    try:
+        if not cap.isOpened():
+            raise gr.Error("Không mở được video/camera.")
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        fps = fps if np.isfinite(fps) and fps > 0 else 30.0
+        pipeline.reset(fps)
+        stride = max(1, int(stride))
+        size = (int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)))
+        writer = cv2.VideoWriter(str(raw_path), cv2.VideoWriter_fourcc(*"mp4v"), fps / stride, size)
+        if not writer.isOpened():
+            raise gr.Error("Không tạo được video kết quả.")
         while cap.isOpened():
-            ret, frame = cap.read()
-            if not ret:
+            if index % stride:
+                if not cap.grab():
+                    break
+                index += 1
+                continue
+            ok, frame = cap.read()
+            if not ok:
                 break
-
-            annotated, alert = pipeline.process_frame(frame, frame_idx)
+            annotated, alert = pipeline.process_frame(frame, index)
             writer.write(annotated)
-
-            if frame_idx % 10 == 0:
-                progress(frame_idx / total_frames, desc=f"Processing frame {frame_idx}/{total_frames}...")
-
-            frame_idx += 1
+            processed += 1
+            if pipeline.latest_alerts:
+                events = pipeline.post_processor.get_summary()
+                json_path.write_text(json.dumps(events, ensure_ascii=False, indent=2), encoding="utf-8")
+                if snapshots:
+                    cv2.imwrite(str(run_dir / f"alert_{index:08d}.jpg"), annotated)
+            now = time.perf_counter()
+            if now - last_display >= 0.2 or alert:
+                scale = min(1.0, 960 / annotated.shape[1])
+                display = cv2.resize(annotated, (round(annotated.shape[1] * scale), round(annotated.shape[0] * scale)))
+                last_frame = cv2.cvtColor(display, cv2.COLOR_BGR2RGB)
+                table = pd.DataFrame(pipeline.post_processor.get_summary()).reindex(columns=columns)
+                state = "Có cảnh báo cần kiểm tra" if pipeline.active_alert_banner and index <= pipeline.banner_display_until_frame else "Chưa có cảnh báo mới"
+                mode = "Mô hình video" if pipeline.use_visual else "Baseline quy tắc — chưa đánh giá độ chính xác"
+                status = f"{state} | {mode} | {index / fps:.1f}s | {processed / max(now-started, 0.001):.1f} FPS xử lý"
+                yield last_frame, table, status, None, None, None, beep if alert and sound else None
+                last_display = now
+            index += 1
     finally:
         cap.release()
-        writer.release()
-
-    events = pipeline.post_processor.get_summary()
-
-    # Convert to browser-compatible H.264 format
-    try:
-        progress(1.0, desc="Encoding video for web playback...")
-    except Exception:
-        pass
-    final_video_path = convert_to_browser_h264(temp_out_path)
-
-    # Build report dataframe
-    rows = []
-    for ev in events:
-        rows.append({
-            "Event ID": ev["event_id"],
-            "Time": ev["timestamp_str"],
-            "Level": ev["level"],
-            "Score": f"{ev['score']:.2f}",
-            "Reasons": ev["reasons"],
-        })
-
-    df = pd.DataFrame(rows)
-    summary_msg = f"✅ Processing completed: {frame_idx} frames analyzed. Found {len(events)} confirmed incidents."
-
-    return final_video_path, df, summary_msg
+        if writer is not None:
+            writer.release()
+        events = pipeline.post_processor.get_summary()
+        json_path.write_text(json.dumps(events, ensure_ascii=False, indent=2), encoding="utf-8")
+        pd.DataFrame(events).reindex(columns=columns).to_csv(csv_path, index=False)
+    if processed == 0:
+        raise gr.Error("Video không có frame đọc được.")
+    final_video = convert_to_browser_h264(raw_path)
+    table = pd.DataFrame(events).reindex(columns=columns)
+    yield last_frame, table, f"Đã xử lý {processed} frame; {len(events)} cảnh báo cần đối chiếu.", final_video, str(json_path), str(csv_path), None
 
 
-def build_app():
-    custom_css = """
-    .alert-header { text-align: center; color: #1e3a8a; }
-    """
-
-    with gr.Blocks(title="Traffic Accident Detection System") as demo:
-        gr.Markdown(
-            """
-            # 🚦 Automated Traffic Accident Detection & Alert System
-            ### Multi-Modal AI Pipeline: YOLO11 + ByteTrack + Kinematic Analysis + Cascade Visual Verification
-            """
-        )
-
+def build_app(config_path="configs/default.yaml"):
+    cfg = yaml.safe_load(Path(resolve_path(config_path)).read_text(encoding="utf-8"))
+    post = cfg["postprocessing"]
+    with gr.Blocks(title="Giám sát sự cố giao thông") as app:
+        gr.Markdown("# Giám sát sự cố giao thông\nTải video lên để kiểm tra tai nạn xe máy và các phương tiện. Điểm mô hình cần được hiệu chuẩn trên camera sử dụng.")
         with gr.Row():
-            with gr.Column(scale=4):
-                input_video = gr.Video(label="Input Traffic Video (MP4 / AVI)")
-                with gr.Accordion("⚙️ Pipeline Sensitivity & Threshold Settings", open=False):
-                    conf_slider = gr.Slider(
-                        minimum=0.1, maximum=0.9, value=0.4, step=0.05,
-                        label="YOLO Vehicle Detection Confidence"
-                    )
-                    rule_slider = gr.Slider(
-                        minimum=0.2, maximum=0.9, value=0.5, step=0.05,
-                        label="Collision Anomaly Alert Threshold"
-                    )
-                    cooldown_slider = gr.Slider(
-                        minimum=1.0, maximum=15.0, value=5.0, step=1.0,
-                        label="Alert Cooldown Interval (seconds)"
-                    )
-                btn_run = gr.Button("🚀 Run Accident Analysis", variant="primary")
-
-            with gr.Column(scale=5):
-                output_video = gr.Video(label="Annotated Video with Incident Tracking")
-                status_box = gr.Textbox(label="Status Summary", interactive=False)
-                events_table = gr.DataFrame(
-                    headers=["Event ID", "Time", "Level", "Score", "Reasons"],
-                    label="🚨 Incident Log",
-                    interactive=False,
-                )
-
-        btn_run.click(
-            fn=process_uploaded_video,
-            inputs=[input_video, conf_slider, rule_slider, cooldown_slider],
-            outputs=[output_video, events_table, status_box],
-        )
-
-    return demo
+            with gr.Column():
+                source = gr.Radio(["Video tải lên"] + ([] if Path("/kaggle").exists() else ["Camera local"]), value="Video tải lên", label="Nguồn")
+                video = gr.Video(label="Video giao thông", sources=["upload"])
+                camera = gr.Number(value=0, precision=0, label="Chỉ số camera local", visible=not Path("/kaggle").exists())
+                with gr.Accordion("Điều chỉnh cảnh báo", open=True):
+                    warning = gr.Slider(0.1, 0.95, value=post["warning_thresh"], step=0.01, label="Ngưỡng cảnh báo")
+                    high = gr.Slider(0.1, 0.99, value=post["high_confidence_thresh"], step=0.01, label="Ngưỡng ưu tiên cao (độ tin cậy, không phải mức thương tích)")
+                    confirmations = gr.Slider(1, 8, value=post["min_consecutive_alerts"], step=1, label="Số lần quan sát xác nhận")
+                    duration = gr.Slider(0, 3, value=post["min_duration_seconds"], step=0.1, label="Thời gian xác nhận tối thiểu (giây)")
+                    cooldown = gr.Slider(0, 30, value=post["cooldown_seconds"], step=1, label="Chống báo lặp cùng sự cố (giây)")
+                    sound = gr.Checkbox(False, label="Phát âm báo (trình duyệt có thể cần cho phép âm thanh)")
+                    snapshots = gr.Checkbox(True, label="Lưu ảnh tại thời điểm cảnh báo")
+                with gr.Accordion("Hiệu năng", open=False):
+                    confidence = gr.Slider(0.05, 0.8, value=cfg["detector"]["conf_threshold"], step=0.05, label="Ngưỡng nhận diện phương tiện")
+                    stride = gr.Slider(1, 3, value=1, step=1, label="Bước frame; tăng có thể bỏ sót va chạm ngắn")
+                start = gr.Button("Phân tích", variant="primary")
+                stop = gr.Button("Dừng")
+            with gr.Column():
+                display = gr.Image(label="Video đang xử lý")
+                status = gr.Textbox(label="Trạng thái")
+                table = gr.Dataframe(label="Nhật ký cảnh báo")
+                result = gr.Video(label="Video kết quả")
+                json_file = gr.File(label="Tải nhật ký JSON")
+                csv_file = gr.File(label="Tải nhật ký CSV")
+                alarm = gr.Audio(label="Âm báo", autoplay=True)
+        def run(*args):
+            yield from analyze_video(*args, config_path=config_path)
+        event = start.click(run, [video, source, camera, confidence, warning, high, confirmations,
+            duration, cooldown, stride, sound, snapshots], [display, table, status, result, json_file, csv_file, alarm],
+            concurrency_limit=1, concurrency_id="gpu")
+        stop.click(fn=None, cancels=[event])
+    return app
 
 
 if __name__ == "__main__":
-    app = build_app()
-    app.queue(default_concurrency_limit=2)
-    app.launch(server_name="0.0.0.0", server_port=7860, share=False)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", default="configs/default.yaml")
+    parser.add_argument("--share", action="store_true", help="Create a temporary public Gradio link")
+    args = parser.parse_args()
+    build_app(args.config).queue(default_concurrency_limit=1).launch(
+        server_name="0.0.0.0", share=args.share,
+        allowed_paths=[str(WORK_ROOT.resolve())],
+    )

@@ -15,14 +15,14 @@ class RuleBasedAccidentDetector:
 
     def __init__(
         self,
-        sudden_decel_thresh: float = 2.0,
-        direction_change_thresh: float = 25.0,
-        iou_overlap_thresh: float = 0.05,
-        distance_decrease_rate: float = 0.25,
-        min_track_length: int = 4,
-        alert_threshold: float = 0.30,
-        min_speed_for_turn: float = 1.5,
-        decel_drop_ratio: float = 0.30,
+        sudden_decel_thresh: float = 4.0,
+        direction_change_thresh: float = 40.0,
+        iou_overlap_thresh: float = 0.15,
+        distance_decrease_rate: float = 0.35,
+        min_track_length: int = 10,
+        alert_threshold: float = 0.55,
+        min_speed_for_turn: float = 2.5,
+        decel_drop_ratio: float = 0.50,
         **kwargs,
     ):
         self.sudden_decel_thresh = sudden_decel_thresh
@@ -48,6 +48,10 @@ class RuleBasedAccidentDetector:
         Evaluate interaction between two tracks at the current frame.
         Applies speed-gated turn analysis, drop-ratio deceleration, and spatial contact rules.
         """
+        # 1. Bỏ qua các track mới xuất hiện hoặc chưa đủ độ dài lịch sử (chống nhiễu ID Switch / Flicker)
+        if len(bboxes_a) < self.min_track_length or len(bboxes_b) < self.min_track_length:
+            return None
+
         reasons = []
         rule_score = 0.0
         rules_triggered = 0
@@ -60,21 +64,21 @@ class RuleBasedAccidentDetector:
         speed_a_prev = np.max(speed_a[-5:-1]) if len(speed_a) > 1 else speed_a_cur
         speed_b_prev = np.max(speed_b[-5:-1]) if len(speed_b) > 1 else speed_b_cur
 
-        # Cả 2 xe đứng yên từ trước -> bỏ qua (xe đỗ hoặc dừng đèn đỏ cạnh nhau)
-        if max(speed_a_prev, speed_b_prev) < 1.5 and max(speed_a_cur, speed_b_cur) < 1.0:
+        # Cả 2 xe đứng yên hoặc di chuyển cực chậm từ trước -> bỏ qua (xe đỗ hoặc dừng đèn đỏ cạnh nhau)
+        if max(speed_a_prev, speed_b_prev) < 2.0 and max(speed_a_cur, speed_b_cur) < 1.2:
             return None
 
-        # Rule 1: Giảm tốc đột ngột (Sudden Deceleration)
+        # Rule 1: Giảm tốc đột ngột (Sudden Deceleration do va chạm)
         drop_a = speed_a_prev - speed_a_cur
         drop_b = speed_b_prev - speed_b_cur
         decel_a_mag = feat_a["accel_mag"][-1] if len(feat_a.get("accel_mag", [])) > 0 else 0.0
         decel_b_mag = feat_b["accel_mag"][-1] if len(feat_b.get("accel_mag", [])) > 0 else 0.0
 
         decel_triggered = False
-        if (speed_a_prev >= 2.2 and (drop_a >= self.sudden_decel_thresh or (drop_a / max(speed_a_prev, 1e-3)) >= self.decel_drop_ratio)) or (decel_a_mag > self.sudden_decel_thresh * 1.5):
+        if (speed_a_prev >= 2.5 and (drop_a >= self.sudden_decel_thresh or (drop_a / max(speed_a_prev, 1e-3)) >= self.decel_drop_ratio)) or (decel_a_mag > self.sudden_decel_thresh * 1.5):
             decel_triggered = True
             reasons.append(f"decel_a({speed_a_prev:.1f}->{speed_a_cur:.1f})")
-        if (speed_b_prev >= 2.2 and (drop_b >= self.sudden_decel_thresh or (drop_b / max(speed_b_prev, 1e-3)) >= self.decel_drop_ratio)) or (decel_b_mag > self.sudden_decel_thresh * 1.5):
+        if (speed_b_prev >= 2.5 and (drop_b >= self.sudden_decel_thresh or (drop_b / max(speed_b_prev, 1e-3)) >= self.decel_drop_ratio)) or (decel_b_mag > self.sudden_decel_thresh * 1.5):
             decel_triggered = True
             reasons.append(f"decel_b({speed_b_prev:.1f}->{speed_b_cur:.1f})")
 
@@ -98,12 +102,12 @@ class RuleBasedAccidentDetector:
             rules_triggered += 1
             rule_score += 0.30
 
-        # Rule 3: Speed Collapse — xe đang chạy nhanh đột ngột dừng hẳn
+        # Rule 3: Speed Collapse — xe đang chạy nhanh đột ngột dừng hẳn sau va chạm
         speed_collapse = False
-        if speed_a_prev >= 2.5 and speed_a_cur < 0.6:
+        if speed_a_prev >= 3.0 and speed_a_cur < 0.5:
             speed_collapse = True
             reasons.append(f"collapse_a({speed_a_prev:.1f}->0)")
-        if speed_b_prev >= 2.5 and speed_b_cur < 0.6:
+        if speed_b_prev >= 3.0 and speed_b_cur < 0.5:
             speed_collapse = True
             reasons.append(f"collapse_b({speed_b_prev:.1f}->0)")
         if speed_collapse:
@@ -120,12 +124,12 @@ class RuleBasedAccidentDetector:
         dist_now = float(np.linalg.norm(c_a_now - c_b_now))
         
         contact_triggered = False
-        if iou >= 0.12 and max(speed_a_prev, speed_b_prev) >= 1.5:
+        if iou >= self.iou_overlap_thresh and max(speed_a_prev, speed_b_prev) >= 1.8:
             contact_triggered = True
             rules_triggered += 1
             rule_score += 0.40
             reasons.append(f"iou_overlap({iou:.2f})")
-        elif iou >= 0.05 and (decel_triggered or turn_triggered or speed_collapse):
+        elif iou >= (self.iou_overlap_thresh * 0.5) and (decel_triggered or turn_triggered or speed_collapse):
             contact_triggered = True
             rules_triggered += 1
             rule_score += 0.25
@@ -133,6 +137,7 @@ class RuleBasedAccidentDetector:
 
         # Rule 5: Tiến lại gần với tốc độ cao (Rapid Convergence)
         k = min(5, len(bboxes_a), len(bboxes_b))
+        converge_triggered = False
         if k >= 3:
             c_a_prev = (bboxes_a[-k][:2] + bboxes_a[-k][2:]) / 2.0
             c_b_prev = (bboxes_b[-k][:2] + bboxes_b[-k][2:]) / 2.0
@@ -141,13 +146,14 @@ class RuleBasedAccidentDetector:
             if dist_prev > 1.0:
                 rel_drop = (dist_prev - dist_now) / dist_prev
                 if rel_drop >= self.distance_decrease_rate and max(speed_a_prev, speed_b_prev) >= 2.5:
+                    converge_triggered = True
                     rules_triggered += 1
                     rule_score += 0.25
                     reasons.append(f"converge({rel_drop * 100:.0f}%)")
 
         # Điều kiện bắt buộc cho va chạm 2 xe:
-        # PHẢI có va chạm tiếp xúc (contact/iou) HOẶC khoảng cách rất gần (<70px) kèm giảm tốc/sụp đổ tốc độ
-        has_physical_contact = contact_triggered or (dist_now < 70.0 and (decel_triggered or speed_collapse))
+        # Bắt buộc phải có tiếp xúc không gian thực sự (IoU >= threshold), HOẶC khoảng cách rất gần (<45px) VÀ văng xoay / sụp đổ tốc độ
+        has_physical_contact = contact_triggered or (dist_now < 45.0 and converge_triggered and (turn_triggered or speed_collapse))
         if not has_physical_contact:
             return None
 
@@ -326,8 +332,10 @@ class RuleBasedAccidentDetector:
             rule_count += 1
             reasons.append(f"solo_fall(ratio={area_ratio:.2f})")
 
-        # Phải thỏa mãn ít nhất 2 điều kiện (ngã + dừng, hoặc xoay gắt + dừng hẳn)
-        if rule_count >= 2:
+        # Phải thỏa mãn ngã xe (aspect ratio thay đổi bất thường) KÈM THEO dừng hoặc xoay mạnh
+        # (Không chấp nhận chỉ xoay + dừng vì đó là xe rẽ cua rồi dừng bình thường)
+        has_fall = (area_ratio < 0.35 or area_ratio > 2.8)
+        if has_fall and (drop >= 2.5 or d_angle > 40.0):
             return {
                 "frame_id": current_frame,
                 "tracks": [tid],

@@ -1,3 +1,5 @@
+> **Cập nhật 05/11/2026:** đọc [hướng dẫn đã rà soát và kế hoạch tối ưu](toi-uu-tai-nan-kaggle.md) trước khi chạy. Notebook 00, 04–09 và runtime đã cập nhật; các lịch tuần, đường dẫn, cấu hình và ước tính hiệu năng bên dưới là tài liệu cũ, chưa được kiểm chứng lại. Các nhánh học sâu mặc định tắt cho đến khi có checkpoint mới đúng schema.
+
 # 📖 Training & Experimentation Guide (Kaggle & Colab)
 
 Tài liệu hướng dẫn chi tiết quy trình huấn luyện các module trong hệ thống nhận diện tai nạn giao thông sử dụng GPU miễn phí từ **Kaggle** (ưu tiên chính) và **Google Colab** (phụ trợ).

@@ -1,3 +1,5 @@
+> **Cập nhật 05/11/2026:** đọc [hướng dẫn đã rà soát và kế hoạch tối ưu](toi-uu-tai-nan-kaggle.md) trước khi chạy. Notebook 00, 04–09 và runtime đã cập nhật; các lịch tuần, đường dẫn, cấu hình và ước tính hiệu năng bên dưới là tài liệu cũ, chưa được kiểm chứng lại. Các nhánh học sâu mặc định tắt cho đến khi có checkpoint mới đúng schema.
+
 # 🏗️ System Architecture & Design Specification
 
 Tài liệu này mô tả chi tiết kiến trúc kỹ thuật của **Hệ Thống Nhận Diện Tai Nạn Giao Thông Tự Động** (Traffic Accident Detection System).

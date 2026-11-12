@@ -1,3 +1,7 @@
+> **Bản hướng dẫn thao tác thay thế (06/11/2026):** hãy thực hiện theo [Hướng dẫn Kaggle từng bước](huong-dan-kaggle-tung-buoc.md). Tài liệu mới đối chiếu với code hiện tại và có hướng dẫn từng thao tác, mã sao chép, lưu/resume và xử lý lỗi. Nội dung bên dưới giữ lại để tham khảo lịch sử.
+
+> **Cập nhật 05/11/2026:** đọc [hướng dẫn đã rà soát và kế hoạch tối ưu](toi-uu-tai-nan-kaggle.md) trước khi chạy. Notebook 00, 04–09 và runtime đã cập nhật; các lịch tuần, đường dẫn, cấu hình và ước tính hiệu năng bên dưới là tài liệu cũ, chưa được kiểm chứng lại. Các nhánh học sâu mặc định tắt cho đến khi có checkpoint mới đúng schema.
+
 # 🚀 Hướng Dẫn Chi Tiết Huấn Luyện & Thực Thi Trên Kaggle (kaggle.com)
 
 > **Dự án:** Hệ thống nhận diện tai nạn giao thông từ video  

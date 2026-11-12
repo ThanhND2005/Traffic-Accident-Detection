@@ -21,15 +21,22 @@ class AccidentFusion(nn.Module):
         motion_weight: float = 0.6,
         visual_weight: float = 0.4,
         weights_path: Optional[str] = None,
+        device: Optional[str] = None,
+        **kwargs,
     ):
         super().__init__()
+        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.method = method  # "cascade", "weighted", or "mlp"
+        if method not in {"cascade", "weighted", "mlp"}:
+            raise ValueError(f"Unknown fusion method: {method}")
+        self.is_trained = False
         self.motion_weight = nn.Parameter(torch.tensor(motion_weight), requires_grad=(method == "weighted"))
         self.visual_weight = nn.Parameter(torch.tensor(visual_weight), requires_grad=(method == "weighted"))
 
         self.fusion_mlp = nn.Sequential(
             nn.Linear(2, 16),
             nn.ReLU(),
+            nn.Dropout(0.2),
             nn.Linear(16, 1),
             nn.Sigmoid(),
         )
@@ -37,12 +44,21 @@ class AccidentFusion(nn.Module):
         if weights_path and os.path.exists(weights_path):
             try:
                 try:
-                    state_dict = torch.load(weights_path, map_location="cpu", weights_only=False)
+                    state_dict = torch.load(weights_path, map_location=self.device, weights_only=False)
                 except TypeError:
-                    state_dict = torch.load(weights_path, map_location="cpu")
+                    state_dict = torch.load(weights_path, map_location=self.device)
+                if isinstance(state_dict, dict) and "state_dict" in state_dict:
+                    state_dict = state_dict["state_dict"]
+                elif isinstance(state_dict, dict) and "model_state_dict" in state_dict:
+                    state_dict = state_dict["model_state_dict"]
                 self.load_state_dict(state_dict)
+                self.is_trained = True
             except Exception as e:
-                print(f"[Warning] Failed to load Fusion weights from {weights_path}: {e}")
+                raise RuntimeError(f"Cannot load fusion checkpoint {weights_path}: {e}") from e
+        elif weights_path:
+            raise FileNotFoundError(weights_path)
+
+        self.to(self.device)
 
     def forward(self, motion_score: torch.Tensor, visual_score: torch.Tensor) -> torch.Tensor:
         """
@@ -76,25 +92,28 @@ class AccidentFusion(nn.Module):
             return float(motion_score)
 
         if self.method == "cascade" or self.method == "weighted":
-            mw = float(self.motion_weight.data)
-            vw = float(self.visual_weight.data)
+            mw = abs(float(self.motion_weight.detach()))
+            vw = abs(float(self.visual_weight.detach()))
             norm = mw + vw + 1e-6
             fused = (mw * motion_score + vw * visual_score) / norm
             return float(fused)
 
         # MLP mode
+        if not self.is_trained:
+            raise RuntimeError("MLP inference requires a trained checkpoint")
         self.eval()
         with torch.no_grad():
-            m_tensor = torch.tensor([[motion_score]], dtype=torch.float32)
-            v_tensor = torch.tensor([[visual_score]], dtype=torch.float32)
+            m_tensor = torch.tensor([[motion_score]], dtype=torch.float32, device=self.device)
+            v_tensor = torch.tensor([[visual_score]], dtype=torch.float32, device=self.device)
             fused = self.forward(m_tensor, v_tensor).item()
         return float(fused)
 
     def save_checkpoint(self, path: str):
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        torch.save(self.state_dict(), path)
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        torch.save({"state_dict": self.state_dict(), "method": self.method}, path)
 
     @classmethod
     def load_from_checkpoint(cls, path: str) -> "AccidentFusion":
-        model = cls(weights_path=path)
+        checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+        model = cls(method=checkpoint.get("method", "weighted"), weights_path=path)
         return model

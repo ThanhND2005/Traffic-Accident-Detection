@@ -35,14 +35,14 @@ def test_pipeline_simulated_collision():
     classes = np.array([3, 3], dtype=np.int32)
     confs = np.array([0.9, 0.9], dtype=np.float32)
 
-    # Frame 0 to 4: approaching
-    # Frame 5: sudden overlap and stop
-    for f in range(6):
-        if f < 5:
+    # Enough history for min_track_length=10 and the 5-frame smoothing window.
+    # Approach for ten frames, then overlap and stop for five frames.
+    for f in range(15):
+        if f < 10:
             # Vehicle 1 moving right
-            b1 = np.array([100 + f * 20, 200, 140 + f * 20, 240], dtype=np.float32)
+            b1 = np.array([100 + f * 10, 200, 140 + f * 10, 240], dtype=np.float32)
             # Vehicle 2 moving left
-            b2 = np.array([300 - f * 20, 200, 340 - f * 20, 240], dtype=np.float32)
+            b2 = np.array([300 - f * 10, 200, 340 - f * 10, 240], dtype=np.float32)
         else:
             # Collision: sudden high overlap and stopped
             b1 = np.array([190, 200, 230, 240], dtype=np.float32)
@@ -60,6 +60,72 @@ def test_pipeline_simulated_collision():
     f_a = pipeline.feature_extractor.compute_single_track_features(c_a, b_a)
     f_b = pipeline.feature_extractor.compute_single_track_features(c_b, b_b)
 
-    eval_res = pipeline.rule_detector.evaluate_pairwise(1, 2, f_a, f_b, b_a, b_b, current_frame=5)
+    eval_res = pipeline.rule_detector.evaluate_pairwise(1, 2, f_a, f_b, b_a, b_b, current_frame=14)
     assert eval_res is not None
     assert eval_res["score"] >= 0.5
+
+
+def test_confirmed_incident_box_stays_visible_when_scene_score_is_higher(monkeypatch):
+    import src.pipeline as module
+    from types import SimpleNamespace
+
+    class Detector:
+        def __init__(self, weights="yolo11s.pt", **kwargs):
+            self.incident = str(weights).endswith("incident.pt")
+            self.model = SimpleNamespace(names={0: "accident" if self.incident else "car"})
+            self.calls = 0
+
+        def class_name(self, index):
+            return self.model.names[int(index)]
+
+        def reset(self):
+            pass
+
+        def track(self, frame, persist=True):
+            return dict(track_ids=np.array([], dtype=int), bboxes=np.empty((0, 4)),
+                        classes=np.array([], dtype=int), confs=np.array([]))
+
+        def detect(self, frame):
+            self.calls += 1
+            boxes = [[30, 70, 80, 120]] if self.calls <= 3 else []
+            score = 0.95 if self.calls == 3 else 0.8
+            return dict(bboxes=np.asarray(boxes, dtype=float).reshape(-1, 4),
+                        classes=np.zeros(len(boxes), dtype=int), confs=np.full(len(boxes), score))
+
+    class Visual:
+        num_frames, crop_size, clip_seconds = 2, 32, 0.2
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def predict(self, frames):
+            return 0.99
+
+    monkeypatch.setattr(module, "YOLODetector", Detector)
+    monkeypatch.setattr(module, "VideoAccidentClassifier", Visual)
+    pipeline = module.AccidentDetectionPipeline({
+        "system": {"device": "cpu", "fps": 10},
+        "incident_detector": {"enabled": True, "weights": "incident.pt", "every_n_frames": 1},
+        "classifiers": {"rule_based": {"enabled": False},
+                        "visual_x3d": {"enabled": True, "weights": "visual.pt",
+                                       "inference_interval_seconds": 1}},
+        "postprocessing": {"min_consecutive_alerts": 2, "window_seconds": 2,
+                           "high_confidence_thresh": 0.9},
+        "alerts": {"banner_seconds": 1},
+    })
+    frame = np.zeros((180, 180, 3), dtype=np.uint8)
+    before, _ = pipeline.process_frame(frame, 0)
+    confirmed, _ = pipeline.process_frame(frame, 1)
+    held, _ = pipeline.process_frame(frame, 2)
+    history = [dict(event) for event in pipeline.post_processor.get_summary()]
+    expired, _ = pipeline.process_frame(frame, 13)
+
+    assert tuple(before[70, 30]) != (0, 0, 255)
+    assert tuple(confirmed[70, 30]) == (0, 0, 255)
+    assert tuple(held[70, 30]) == (0, 0, 255)
+    assert tuple(expired[70, 30]) != (0, 0, 255)
+    assert [(event["level"], event["incident_id"]) for event in history] == [
+        ("WARNING", 1), ("CRITICAL", 1)]
+    assert tuple(confirmed[10, 10]) == (0, 140, 255)  # WARNING banner
+    assert tuple(held[10, 10]) == (0, 0, 200)  # New CRITICAL alert on top
+    assert tuple(held[58, 10]) == (0, 140, 255)  # Previous WARNING still visible

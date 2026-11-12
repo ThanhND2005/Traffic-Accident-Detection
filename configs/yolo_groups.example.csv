@@ -1,0 +1,5 @@
+image_path,source_id,split
+images/train/camera_A_0001.jpg,camera_A_day1,train
+images/train/camera_A_0002.jpg,camera_A_day1,train
+images/val/camera_B_0001.jpg,camera_B_day2,val
+images/test/camera_C_0001.jpg,camera_C_day3,test

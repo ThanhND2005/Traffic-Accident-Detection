@@ -1,180 +1,134 @@
-"""
-Post-Processing Module.
-Filters false positives via temporal sliding window smoothing, temporal NMS, cooldown intervals,
-and categorizes alerts into confidence tiers (Critical Alert vs Warning).
-"""
-
+"""Time based, per-incident confirmation and suppression of repeated alerts."""
 from collections import deque
-from typing import List, Dict, Any, Optional
+from copy import deepcopy
+import math
 import numpy as np
+from ..features.motion_features import compute_iou
 
 
 class PostProcessor:
-    """
-    Performs temporal filtering, suppression, and structured incident reporting for accident detections.
-    """
-
-    def __init__(
-        self,
-        temporal_window: int = 5,
-        min_consecutive_alerts: int = 3,
-        nms_temporal_seconds: float = 2.0,
-        cooldown_seconds: float = 5.0,
-        high_confidence_thresh: float = 0.80,
-        warning_thresh: float = 0.50,
-        fps: float = 30.0,
-    ):
+    def __init__(self, temporal_window=10, min_consecutive_alerts=3,
+                 nms_temporal_seconds=3.0, cooldown_seconds=5.0,
+                 high_confidence_thresh=0.85, warning_thresh=0.6, fps=30.0,
+                 window_seconds=None, min_duration_seconds=0.0,
+                 spatial_iou_threshold=0.1, **kwargs):
+        if not 0 <= warning_thresh <= high_confidence_thresh <= 1:
+            raise ValueError("Require 0 <= warning_thresh <= high_confidence_thresh <= 1")
+        if temporal_window < 1 or not 1 <= min_consecutive_alerts <= temporal_window:
+            raise ValueError("Require 1 <= min_consecutive_alerts <= temporal_window")
+        if min(nms_temporal_seconds, cooldown_seconds, min_duration_seconds) < 0:
+            raise ValueError("Durations must be non-negative")
+        if window_seconds is not None and window_seconds <= 0:
+            raise ValueError("window_seconds must be positive")
         self.temporal_window = temporal_window
-        self.min_consecutive_alerts = min_consecutive_alerts
-        self.nms_frames = int(nms_temporal_seconds * fps)
-        self.cooldown_frames = int(cooldown_seconds * fps)
+        self.min_consecutive_alerts = min_consecutive_alerts  # k observations in window
+        self.nms_seconds = nms_temporal_seconds
+        self.cooldown_seconds = cooldown_seconds
+        self.window_seconds = window_seconds
+        self.min_duration_seconds = min_duration_seconds
+        self.spatial_iou_threshold = spatial_iou_threshold
         self.high_thresh = high_confidence_thresh
         self.warning_thresh = warning_thresh
-        self.fps = fps
+        self.set_fps(fps)
+        self.reset()
 
-        # Internal state
-        # track_id (or pair tuple) -> deque of (frame_id, score, raw_event)
-        self.history_buffer = deque(maxlen=self.temporal_window)
-        self.confirmed_events: List[Dict[str, Any]] = []
-        self.last_alert_frame: int = -9999
-        self.event_counter: int = 0
+    def set_fps(self, fps):
+        if not math.isfinite(fps) or fps <= 0:
+            raise ValueError("FPS must be positive and finite")
+        self.fps = float(fps)
+        self.nms_frames = round(self.nms_seconds * fps)
+        self.cooldown_frames = round(self.cooldown_seconds * fps)
 
-    def process_frame_candidate(
-        self,
-        frame_id: int,
-        candidate_event: Optional[Dict[str, Any]],
-    ) -> Optional[Dict[str, Any]]:
-        """
-        Process detection candidate from current frame.
+    def reset(self):
+        self.history_buffer = deque()
+        self.confirmed_events = []
+        self.active_incidents = []
+        self.last_alert_frame = -999999
+        self.event_counter = 0
 
-        Args:
-            frame_id: Current video frame index.
-            candidate_event: Raw candidate dict containing score, tracks, reasons, bbox, or None.
+    def _related(self, a, b):
+        # Scene scores have no object localization; don't merge with all objects.
+        if a.get("scope") == "scene" or b.get("scope") == "scene":
+            return a.get("scope") == b.get("scope") == "scene"
+        if set(a.get("tracks", [])) & set(b.get("tracks", [])):
+            return True
+        ab, bb = a.get("bbox", []), b.get("bbox", [])
+        return len(ab) == len(bb) == 4 and compute_iou(np.asarray(ab), np.asarray(bb)) >= self.spatial_iou_threshold
 
-        Returns:
-            Confirmed alert dict if triggered, else None.
-        """
-        if candidate_event is not None and candidate_event.get("score", 0.0) >= self.warning_thresh:
-            self.history_buffer.append((frame_id, candidate_event["score"], candidate_event))
-        else:
-            self.history_buffer.append((frame_id, 0.0, None))
+    @staticmethod
+    def _merge(event, raw, frame_id):
+        event["tracks"] = sorted(set(event.get("tracks", [])) | set(raw.get("tracks", [])))
+        event["num_vehicles"] = len(event["tracks"])
+        event["frame_end"] = frame_id
+        event["score"] = max(event["score"], float(raw["score"]))
+        a, b = event.get("bbox", []), raw.get("bbox", [])
+        if len(a) == len(b) == 4:
+            event["bbox"] = [min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3])]
 
-        # Check if candidate extends an ongoing confirmed incident (e.g. 3rd vehicle joins collision)
-        if candidate_event is not None and candidate_event.get("score", 0.0) >= self.warning_thresh and self.confirmed_events:
-            last_event = self.confirmed_events[-1]
-            time_gap = frame_id - last_event["frame_end"]
-            event_duration = frame_id - last_event["frame_start"]
-            
-            # If within active incident window and not exceeding max event duration (e.g. max 5s)
-            if time_gap <= max(self.nms_frames, int(self.fps * 2.0)) and event_duration <= int(self.fps * 5.0):
-                c_tracks = set(candidate_event.get("tracks", []))
-                last_tracks = set(last_event.get("tracks", []))
-                
-                # Check track sharing or spatial proximity
-                shares_track = bool(c_tracks & last_tracks)
-                from ..features.motion_features import compute_iou
-                spatial_overlap = False
-                if candidate_event.get("bbox") and last_event.get("bbox"):
-                    spatial_overlap = compute_iou(np.array(candidate_event["bbox"]), np.array(last_event["bbox"])) > 0.05
-                
-                if shares_track or spatial_overlap:
-                    # Merge and expand ongoing incident
-                    merged_tracks = sorted(list(last_tracks | c_tracks))
-                    last_event["tracks"] = merged_tracks
-                    last_event["num_vehicles"] = len(merged_tracks)
-                    last_event["frame_end"] = frame_id
-                    last_event["score"] = max(last_event["score"], candidate_event.get("score", 0.0))
-                    
-                    # Update union bbox
-                    cb = candidate_event.get("bbox")
-                    lb = last_event.get("bbox")
-                    if cb and lb:
-                        last_event["bbox"] = [
-                            float(min(lb[0], cb[0])),
-                            float(min(lb[1], cb[1])),
-                            float(max(lb[2], cb[2])),
-                            float(max(lb[3], cb[3])),
-                        ]
-                    self.last_alert_frame = frame_id
-                    return None
+    def _record_alert(self, incident, frame_id, frame_start, incident_id=None):
+        """Store a snapshot so later score changes cannot rewrite the alert history."""
+        self.event_counter += 1
+        timestamp = frame_id / self.fps
+        alert = deepcopy(incident)
+        alert.update(event_id=self.event_counter,
+                     incident_id=incident_id if incident_id is not None else self.event_counter,
+                     frame_start=frame_start, frame_end=frame_id,
+                     timestamp_sec=timestamp,
+                     timestamp_str=f"{int(timestamp // 60):02d}:{timestamp % 60:04.1f}")
+        self.confirmed_events.append(alert)
+        self.last_alert_frame = frame_id
+        return alert
 
-        # Check if cooldown is active for a separate new event
-        if (frame_id - self.last_alert_frame) < self.cooldown_frames:
-            return None
+    def process_frame_candidates(self, frame_id, candidates):
+        window = self.window_seconds or self.temporal_window / self.fps
+        cutoff = frame_id - round(window * self.fps)
+        while self.history_buffer and self.history_buffer[0][0] <= cutoff:
+            self.history_buffer.popleft()
+        alerts = []
+        # Highest score first prevents a WARNING and CRITICAL being emitted for
+        # the same incident from two candidates on one frame.
+        for raw in sorted(candidates, key=lambda item: float(item.get("score", 0)), reverse=True):
+            score = float(raw.get("score", 0))
+            if not math.isfinite(score) or not self.warning_thresh <= score <= 1:
+                continue
+            related_event = next((e for e in reversed(self.active_incidents)
+                                  if frame_id - e["frame_end"] <= max(self.nms_frames, self.cooldown_frames)
+                                  and self._related(e, raw)), None)
+            if related_event is not None:
+                previous_level = related_event["level"]
+                self._merge(related_event, raw, frame_id)
+                if previous_level == "WARNING" and related_event["score"] >= self.high_thresh:
+                    related_event["level"] = "CRITICAL"
+                    related_event["reasons"] = raw.get("reasons", related_event.get("reasons", "incident_candidate"))
+                    alerts.append(self._record_alert(related_event, frame_id, frame_id,
+                                                      incident_id=related_event["incident_id"]))
+                continue
+            self.history_buffer.append((frame_id, deepcopy(raw)))
+            # Several candidates from one frame are only ONE temporal observation.
+            observations = {}
+            for f, old in self.history_buffer:
+                if self._related(raw, old):
+                    if f not in observations or old["score"] > observations[f]["score"]:
+                        observations[f] = old
+            if len(observations) < self.min_consecutive_alerts:
+                continue
+            if (frame_id - min(observations)) / self.fps < self.min_duration_seconds:
+                continue
+            best = max(observations.values(), key=lambda e: e["score"])
+            event = deepcopy(best)
+            event["reasons"] = best.get("reasons", "incident_candidate")
+            for old in observations.values():
+                self._merge(event, old, frame_id)
+            event["level"] = "CRITICAL" if event["score"] >= self.high_thresh else "WARNING"
+            alert = self._record_alert(event, frame_id, min(observations))
+            self.active_incidents.append(deepcopy(alert))
+            alerts.append(alert)
+            self.history_buffer = deque((f, e) for f, e in self.history_buffer if not self._related(event, e))
+        return alerts
 
-        # Check if sliding window has enough consecutive/frequent high-score frames
-        valid_frames = [item for item in self.history_buffer if item[1] >= self.warning_thresh]
-        if len(valid_frames) >= self.min_consecutive_alerts:
-            # Pick highest score event in the window
-            best_frame, best_score, best_raw = max(valid_frames, key=lambda x: x[1])
+    def process_frame_candidate(self, frame_id, candidate_event):
+        alerts = self.process_frame_candidates(frame_id, [candidate_event] if candidate_event else [])
+        return alerts[0] if alerts else None
 
-            # Accumulate all unique tracks in the detection window (combines multi-vehicle contacts)
-            all_window_tracks = set()
-            all_window_boxes = []
-            all_window_reasons = []
-            for item in valid_frames:
-                raw_e = item[2]
-                if raw_e:
-                    all_window_tracks.update(raw_e.get("tracks", []))
-                    if raw_e.get("bbox"):
-                        all_window_boxes.append(raw_e["bbox"])
-                    if raw_e.get("reasons"):
-                        all_window_reasons.append(raw_e["reasons"])
-
-            merged_tracks = sorted(list(all_window_tracks)) if all_window_tracks else best_raw.get("tracks", [])
-            num_vehicles = len(merged_tracks)
-
-            # Union bbox over the triggering window
-            if all_window_boxes:
-                union_box = [
-                    float(min(b[0] for b in all_window_boxes)),
-                    float(min(b[1] for b in all_window_boxes)),
-                    float(max(b[2] for b in all_window_boxes)),
-                    float(max(b[3] for b in all_window_boxes)),
-                ]
-            else:
-                union_box = best_raw.get("bbox", [])
-
-            # Determine alert severity level (boosted to CRITICAL if >= 3 vehicles or high score)
-            level = "CRITICAL" if (best_score >= self.high_thresh or num_vehicles >= 3) else "WARNING"
-
-            # Check Temporal NMS with existing confirmed events
-            if self.confirmed_events:
-                last_event = self.confirmed_events[-1]
-                if (frame_id - last_event["frame_end"]) < self.nms_frames:
-                    # Update previous event window
-                    last_event["frame_end"] = frame_id
-                    last_event["score"] = max(last_event["score"], best_score)
-                    last_event["tracks"] = sorted(list(set(last_event["tracks"]) | set(merged_tracks)))
-                    last_event["num_vehicles"] = len(last_event["tracks"])
-                    return None
-
-            self.event_counter += 1
-            timestamp = frame_id / max(self.fps, 1.0)
-
-            unique_reasons = " | ".join(list(dict.fromkeys(all_window_reasons))) if all_window_reasons else best_raw.get("reasons", "kinematic_anomaly")
-
-            confirmed = {
-                "event_id": self.event_counter,
-                "frame_start": valid_frames[0][0],
-                "frame_end": frame_id,
-                "timestamp_sec": round(timestamp, 2),
-                "timestamp_str": f"{int(timestamp // 60):02d}:{int(timestamp % 60):02d}.{int((timestamp % 1) * 10):01d}",
-                "level": level,
-                "score": round(best_score, 3),
-                "tracks": merged_tracks,
-                "num_vehicles": num_vehicles,
-                "bbox": union_box,
-                "reasons": unique_reasons,
-            }
-
-            self.confirmed_events.append(confirmed)
-            self.last_alert_frame = frame_id
-            self.history_buffer.clear()
-            return confirmed
-
-        return None
-
-    def get_summary(self) -> List[Dict[str, Any]]:
-        """Return list of all registered incidents."""
+    def get_summary(self):
         return self.confirmed_events

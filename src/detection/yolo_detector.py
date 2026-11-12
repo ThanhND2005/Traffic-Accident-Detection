@@ -21,6 +21,9 @@ class YOLODetector:
         iou_threshold: float = 0.5,
         target_classes: Optional[List[int]] = None,
         tracker_config: str = "configs/bytetrack_custom.yaml",
+        img_size: int = 640,
+        half: bool = True,
+        target_class_names: Optional[List[str]] = None,
     ):
         """
         Initialize the YOLO detector.
@@ -43,21 +46,40 @@ class YOLODetector:
         self.iou_threshold = iou_threshold
         self.target_classes = target_classes
         self.tracker_config = tracker_config
+        self.img_size = img_size
+        self.half = half and str(self.device).startswith("cuda")
 
         # Lazy loading or immediate load of YOLO
         self.model = None
         self._load_model()
+        if target_class_names is not None:
+            wanted = {str(n).lower() for n in target_class_names}
+            names = self.model.names
+            items = names.items() if isinstance(names, dict) else enumerate(names)
+            self.target_classes = [int(i) for i, name in items if str(name).lower() in wanted]
+            if not self.target_classes:
+                raise ValueError("No requested traffic class names found in detector checkpoint")
 
     def _load_model(self):
         """Loads the Ultralytics YOLO model."""
         try:
             from ultralytics import YOLO
+            from ultralytics.cfg import DEFAULT_CFG_DICT
+            self.precision_args = ({"quantize": 16 if self.half else 32}
+                                   if "quantize" in DEFAULT_CFG_DICT else {"half": self.half})
             self.model = YOLO(self.weights)
             self.model.to(self.device)
         except Exception as e:
-            # Keep reference for mocking/graceful degradation if ultralytics not installed or offline
-            print(f"[Warning] Failed to initialize YOLO with '{self.weights}': {e}. Detector in dummy mode.")
-            self.model = None
+            raise RuntimeError(f"Cannot load detector {self.weights}: {e}") from e
+
+    def reset(self):
+        predictor = getattr(self.model, "predictor", None)
+        for tracker in getattr(predictor, "trackers", []):
+            tracker.reset()
+
+    def class_name(self, class_id):
+        names = self.model.names
+        return str(names.get(int(class_id), "unknown") if isinstance(names, dict) else names[int(class_id)])
 
     def detect(self, frame: np.ndarray) -> Dict[str, np.ndarray]:
         """
@@ -85,6 +107,8 @@ class YOLODetector:
             iou=self.iou_threshold,
             classes=self.target_classes,
             device=self.device,
+            imgsz=self.img_size,
+            **self.precision_args,
             verbose=False,
         )
 
@@ -134,6 +158,8 @@ class YOLODetector:
             iou=self.iou_threshold,
             classes=self.target_classes,
             device=self.device,
+            imgsz=self.img_size,
+            **self.precision_args,
             verbose=False,
         )
 
